@@ -1016,7 +1016,7 @@ final class AdaptivePoolingAllocator implements AdaptiveByteBufAllocator.Adaptiv
 
             Chunk nextChunk = NEXT_IN_LINE.get(this);
             if (nextChunk != null && nextChunk != MAGAZINE_FREED
-                    && chunk.remainingCapacity() > nextChunk.remainingCapacity()) {
+                    && chunk.remainingCapacity() > nextChunk.peekRemainingCapacity()) {
                 if (NEXT_IN_LINE.compareAndSet(this, nextChunk, chunk)) {
                     nextChunk.releaseFromMagazine();
                     return;
@@ -1075,7 +1075,7 @@ final class AdaptivePoolingAllocator implements AdaptiveByteBufAllocator.Adaptiv
         }
     }
 
-    private static class Chunk implements ReferenceCounted {
+    static class Chunk implements ReferenceCounted {
         private static final long REFCNT_FIELD_OFFSET =
                 ReferenceCountUpdater.getUnsafeOffset(Chunk.class, "refCnt");
         private static final AtomicIntegerFieldUpdater<Chunk> AIF_UPDATER =
@@ -1234,6 +1234,11 @@ final class AdaptivePoolingAllocator implements AdaptiveByteBufAllocator.Adaptiv
             return capacity - allocatedBytes;
         }
 
+        /** Like {@link #remainingCapacity()}, but never modifies this chunk: safe without exclusive access. */
+        public int peekRemainingCapacity() {
+            return remainingCapacity();
+        }
+
         public boolean hasUnprocessedFreelistEntries() {
             return false;
         }
@@ -1295,7 +1300,7 @@ final class AdaptivePoolingAllocator implements AdaptiveByteBufAllocator.Adaptiv
      * StoreLoad barrier via its {@code offer()}), then reads {@code state} — this guarantees
      * visibility of any preceding {@link #markToDeallocate()} write.
      */
-    private static final class SizeClassedChunk extends Chunk {
+    static final class SizeClassedChunk extends Chunk {
         private static final int FREE_LIST_EMPTY = -1;
         private static final int AVAILABLE = -1;
         // Integer.MIN_VALUE so that `DEALLOCATED + externalFreeList.size()` can never equal `segments`,
@@ -1335,7 +1340,7 @@ final class AdaptivePoolingAllocator implements AdaptiveByteBufAllocator.Adaptiv
             }
             allocatedBytes += segmentSize;
             try {
-                buf.init(delegate, this, 0, 0, startIndex, size, startingCapacity, maxCapacity);
+                buf.init(delegate, this, 0, 0, startIndex, size, Math.min(startingCapacity, segmentSize), maxCapacity);
             } catch (Throwable t) {
                 allocatedBytes -= segmentSize;
                 releaseSegmentOffsetIntoFreeList(startIndex);
@@ -1374,23 +1379,37 @@ final class AdaptivePoolingAllocator implements AdaptiveByteBufAllocator.Adaptiv
             return !externalFreeList.isEmpty();
         }
 
+        /**
+         * May update {@code allocatedBytes} from the free lists, so only the thread that holds this chunk may call
+         * it. Other threads use {@link #peekRemainingCapacity()}.
+         */
         @Override
         public int remainingCapacity() {
             int remaining = super.remainingCapacity();
             return remaining > segmentSize ? remaining : updateRemainingCapacity(remaining);
         }
 
+        @Override
+        public int peekRemainingCapacity() {
+            int remaining = super.remainingCapacity();
+            return remaining > segmentSize ? remaining : freeSegments() * segmentSize;
+        }
+
         private int updateRemainingCapacity(int snapshotted) {
+            int updated = freeSegments() * segmentSize;
+            if (updated != snapshotted) {
+                allocatedBytes = capacity() - updated;
+            }
+            return updated;
+        }
+
+        private int freeSegments() {
             int freeSegments = externalFreeList.size();
             IntStack localFreeList = this.localFreeList;
             if (localFreeList != null) {
                 freeSegments += localFreeList.size();
             }
-            int updated = freeSegments * segmentSize;
-            if (updated != snapshotted) {
-                allocatedBytes = capacity() - updated;
-            }
-            return updated;
+            return freeSegments;
         }
 
         private void releaseSegmentOffsetIntoFreeList(int startIndex) {
